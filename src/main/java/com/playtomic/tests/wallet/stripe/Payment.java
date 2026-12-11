@@ -1,10 +1,12 @@
-package com.playtomic.tests.wallet.service;
+package com.playtomic.tests.wallet.stripe;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import lombok.Getter;
 import lombok.NonNull;
 
-public class Payment {
+@Getter
+class Payment {
 
     @NonNull
     private String id;

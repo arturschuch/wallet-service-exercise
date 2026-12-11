@@ -1,0 +1,22 @@
+# What the wallet service needs around it to run locally:
+#   docker compose up -d
+services:
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: wallet
+      POSTGRES_USER: wallet
+      POSTGRES_PASSWORD: wallet
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wallet -d wallet"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  stripe-simulator:
+    build: stripe-simulator
+    ports:
+      - "11111:11111"

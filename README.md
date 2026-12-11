@@ -1,4 +1,42 @@
-# Wallets Service
+# Wallet service
+
+My solution to the Playtomic backend technical test. This repository has two documents:
+
+- **What was requested**: the statement of the exercise, kept exactly as it was given, at the end of this file.
+- **What I decided and why**: [SOLUTION.md](SOLUTION.md). It explains the decisions I took, how the service stays
+  correct with several instances, what I changed in the code that was given, and what I left out.
+
+## Run it
+
+```
+docker compose up -d
+mvn spring-boot:run
+```
+
+`docker compose up -d` starts what the service needs around it: a PostgreSQL and the Stripe simulator.
+
+The endpoints are documented with Swagger, where they can also be tried: http://localhost:8090/swagger-ui.html
+
+To see two instances share the same wallets, start a second one on another port:
+
+```
+mvn spring-boot:run -Dspring-boot.run.arguments=--server.port=8091
+```
+
+## Test it
+
+```
+mvn verify
+```
+
+The tests that touch the database start their own PostgreSQL with Testcontainers, so Docker has to be running, but
+not the compose stack.
+
+## The exercise, as it was given
+
+> The statement mentions an H2 database and starting the simulator by hand. I replaced both with the
+> `docker-compose.yml` above; [SOLUTION.md](SOLUTION.md) says why.
+
 In Playtomic, we have a service to manage our wallets. Our players can top-up their wallets using a credit card and spend that money on our platform (bookings, racket rentals, ...)
 
 That service has the following operations:
