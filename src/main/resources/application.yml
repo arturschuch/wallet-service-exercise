@@ -1,25 +1,56 @@
 spring.profiles.active: develop
 server:
   port: 8090
+spring:
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+  datasource:
+    hikari:
+      # When the database is down a request fails in 3 seconds, instead of holding its thread for the default 30.
+      connection-timeout: 3000
+  jpa:
+    # No database connection is held while a request waits for the payments platform.
+    open-in-view: false
+    hibernate:
+      # Flyway owns the schema; Hibernate only checks that the entities match it.
+      ddl-auto: validate
+# Only /actuator/health is exposed. Readiness includes the database, so an instance that
+# cannot reach it stops receiving requests; liveness does not, so it is not restarted for that.
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState, db
+wallet.deposit:
+  # A deposit still pending after this long was abandoned by an instance that died, and is failed.
+  # It has to stay well above the longest a request can take, which the two timeouts below decide.
+  pending-timeout: PT2M
+  abandoned-check-interval: PT1M
+stripe.simulator:
+  connect-timeout: PT2S
+  read-timeout: PT10S
+# API documentation: /swagger-ui.html and /v3/api-docs
+springdoc:
+  default-consumes-media-type: application/json
+  default-produces-media-type: application/json
+  swagger-ui:
+    # By path, so the page reads wallet, deposits, purchases, refunds, transactions.
+    operations-sorter: alpha
 ---
 spring.config.activate.on-profile: develop
+# The PostgreSQL and the Stripe simulator of docker-compose.yml.
 spring:
-  jpa:
-    show_sql: false
-    database: H2
   datasource:
-    url: jdbc:h2:mem:testdb;DB_CLOSE_ON_EXIT=FALSE;IGNORECASE=TRUE
-    initialize: false
+    url: ${WALLET_DB_URL:jdbc:postgresql://localhost:5432/wallet}
+    username: ${WALLET_DB_USERNAME:wallet}
+    password: ${WALLET_DB_PASSWORD:wallet}
 stripe.simulator.charges-uri: http://localhost:11111/v1/stripe-simulator/charges
 stripe.simulator.refunds-uri: http://localhost:11111/v1/stripe-simulator/payments/{payment_id}/refunds
 ---
 spring.config.activate.on-profile: test
-spring:
-  jpa:
-    show_sql: false
-    database: H2
-  datasource:
-    url: jdbc:h2:mem:testdb;DB_CLOSE_ON_EXIT=FALSE;IGNORECASE=TRUE
-    initialize: false
+# No database here: each test that needs one starts a PostgreSQL with Testcontainers.
 stripe.simulator.charges-uri: http://localhost:9999
 stripe.simulator.refunds-uri: http://localhost:9999
