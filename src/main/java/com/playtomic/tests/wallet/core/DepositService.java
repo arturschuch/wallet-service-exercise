@@ -44,6 +44,10 @@ public class DepositService {
             return replay(transactions.findByWalletIdAndIdempotencyKey(walletId, idempotencyKey).orElseThrow(), amount);
         }
         WalletTransaction deposit = opened.get();
+        // In production I would not charge from the request. An outbox row written together with the
+        // pending deposit would be picked up by a worker, so the charge survives a crash and no request
+        // waits for the platform. That needs an idempotency key on the charge, or a retry could charge
+        // twice, and a card token to store instead of the number. The simulator has neither.
         String paymentId = charge(deposit, creditCardNumber);
         return credit(deposit, paymentId);
     }
