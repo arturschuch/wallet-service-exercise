@@ -32,7 +32,13 @@ class WalletLedger {
     @Transactional
     public Optional<WalletTransaction> openDeposit(UUID walletId, String idempotencyKey, BigDecimal amount) {
         requireWallet(walletId);
-        return recorded(WalletTransaction.pendingDeposit(walletId, idempotencyKey, amount));
+        Optional<WalletTransaction> deposit = recorded(WalletTransaction.pendingDeposit(walletId, idempotencyKey, amount));
+        // Existing keys still replay. Rolling back a blocked insert leaves the new key unused.
+        if (deposit.isPresent() && transactions.hasUnresolvedDeposit(walletId, amount)) {
+            throw new IdempotencyConflictException(
+                    "A deposit of this amount is awaiting reconciliation. Check its status before trying again.");
+        }
+        return deposit;
     }
 
     /**
@@ -45,46 +51,37 @@ class WalletLedger {
      */
     @Transactional
     public Optional<WalletTransaction> completeDeposit(WalletTransaction deposit, String paymentId) {
-        if (resolve(deposit, TransactionStatus.COMPLETED, paymentId, null)) {
+        if (transactions.completeDeposit(deposit.getId(), paymentId, Instant.now()) == 1) {
             wallets.credit(deposit.getWalletId(), deposit.getAmount());
         }
         return transactions.findById(deposit.getId())
                 .filter(found -> found.getStatus() == TransactionStatus.COMPLETED);
     }
 
-    /**
-     * Marks the deposit as failed. Returns false when it was not pending any more,
-     * which means it was already resolved one way or the other.
-     */
     @Transactional
-    public boolean failDeposit(WalletTransaction deposit, String paymentId, String reason) {
-        return resolve(deposit, TransactionStatus.FAILED, paymentId, reason);
+    public boolean failDeposit(WalletTransaction deposit, String reason) {
+        return transactions.recordOutcome(deposit.getId(), TransactionStatus.FAILED, null, reason, Instant.now()) == 1;
     }
 
-    /**
-     * Records that the deposit was charged as this payment and not credited, so the payment has to
-     * be given back: the deposit becomes failed, if it was not already, and keeps the payment id.
-     * Returns false when nothing is owed because the deposit is completed.
-     */
     @Transactional
-    public boolean oweRefund(WalletTransaction deposit, String paymentId, String reason) {
-        return transactions.oweRefund(deposit.getId(), paymentId, reason, Instant.now()) == 1;
+    public void requestReconciliation(WalletTransaction deposit, String paymentId, String reason) {
+        transactions.recordOutcome(deposit.getId(), TransactionStatus.RECONCILIATION, paymentId, reason, Instant.now());
     }
 
-    /**
-     * Fails every deposit that has been pending since before the given moment. One statement,
-     * so it does not matter how many instances run it, or that a request resolves one of them
-     * at the same time: each deposit is resolved by whoever gets there first.
-     */
     @Transactional
-    public int failDepositsPendingSince(Instant before, String reason) {
-        return transactions.failPendingSince(before, reason, Instant.now());
+    public boolean oweRefund(WalletTransaction deposit, String paymentId) {
+        return transactions.recordOutcome(deposit.getId(), TransactionStatus.REFUND_PENDING,
+                paymentId, DepositService.REFUND_PENDING, Instant.now()) == 1;
     }
 
-    /** Replaces the reason of a failed deposit, only if it still has the expected one. */
     @Transactional
-    public boolean changeFailureReason(WalletTransaction deposit, String from, String to) {
-        return transactions.changeFailureReason(deposit.getId(), from, to, Instant.now()) == 1;
+    public boolean confirmRefund(WalletTransaction deposit, String paymentId) {
+        return transactions.confirmRefund(deposit.getId(), paymentId, DepositService.REFUNDED, Instant.now()) == 1;
+    }
+
+    @Transactional
+    public int flagDepositsPendingSince(Instant before) {
+        return transactions.flagPendingSince(before, DepositService.CHARGE_UNCONFIRMED, Instant.now());
     }
 
     /**
@@ -128,10 +125,5 @@ class WalletLedger {
 
     private Optional<WalletTransaction> recorded(WalletTransaction transaction) {
         return transactions.insertUnlessItExists(transaction) ? Optional.of(transaction) : Optional.empty();
-    }
-
-    private boolean resolve(WalletTransaction deposit, TransactionStatus status, String paymentId, String reason) {
-        return transactions.transition(
-                deposit.getId(), TransactionStatus.PENDING, status, paymentId, reason, Instant.now()) == 1;
     }
 }

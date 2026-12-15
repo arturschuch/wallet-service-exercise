@@ -61,64 +61,61 @@ interface WalletTransactionRepository extends JpaRepository<WalletTransaction, U
     /** Newest first. The id breaks ties so the order is stable from one page to the next. */
     Slice<WalletTransaction> findByWalletIdOrderByCreatedAtDescIdDesc(UUID walletId, Pageable pageable);
 
-    /**
-     * Moves a transaction from one status to another, only if it is still in the expected one.
-     * Returns 1 when this call made the change and 0 when somebody else already resolved it.
-     */
-    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Modifying(clearAutomatically = true)
     @Query("""
             update WalletTransaction t
-               set t.status = :to, t.paymentId = :paymentId, t.failureReason = :failureReason, t.updatedAt = :now
-             where t.id = :id and t.status = :from
+               set t.status = com.playtomic.tests.wallet.core.TransactionStatus.COMPLETED,
+                   t.paymentId = :paymentId, t.updatedAt = :now
+             where t.id = :id and t.status = com.playtomic.tests.wallet.core.TransactionStatus.PENDING
             """)
-    int transition(@Param("id") UUID id,
-                   @Param("from") TransactionStatus from,
-                   @Param("to") TransactionStatus to,
-                   @Param("paymentId") String paymentId,
-                   @Param("failureReason") String failureReason,
-                   @Param("now") Instant now);
+    int completeDeposit(@Param("id") UUID id, @Param("paymentId") String paymentId, @Param("now") Instant now);
 
-    /**
-     * Fails a transaction that was charged and not credited, and keeps the payment that has to be
-     * given back. It applies to a pending transaction and to one that failed without a payment,
-     * never to a completed one.
-     */
-    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Modifying(clearAutomatically = true)
     @Query("""
             update WalletTransaction t
-               set t.status = com.playtomic.tests.wallet.core.TransactionStatus.FAILED,
-                   t.paymentId = :paymentId, t.failureReason = :reason, t.updatedAt = :now
+               set t.status = com.playtomic.tests.wallet.core.TransactionStatus.REFUNDED,
+                   t.failureReason = :reason, t.updatedAt = :now
+             where t.id = :id and t.paymentId = :paymentId
+               and t.status = com.playtomic.tests.wallet.core.TransactionStatus.REFUND_PENDING
+            """)
+    int confirmRefund(@Param("id") UUID id, @Param("paymentId") String paymentId,
+                      @Param("reason") String reason, @Param("now") Instant now);
+
+    boolean existsByPaymentIdAndIdNot(String paymentId, UUID id);
+
+    long countByStatus(TransactionStatus status);
+
+    @Query(nativeQuery = true, value = """
+            select exists (select 1 from wallet_transaction
+              where wallet_id = :walletId and amount = :amount
+                and status in ('RECONCILIATION', 'REFUND_PENDING'))
+            """)
+    boolean hasUnresolvedDeposit(@Param("walletId") UUID walletId, @Param("amount") BigDecimal amount);
+
+    /** A late answer may resolve a deposit the scheduler already flagged for review. */
+    @Modifying(clearAutomatically = true)
+    @Query("""
+            update WalletTransaction t
+               set t.status = :status, t.paymentId = :paymentId, t.failureReason = :reason, t.updatedAt = :now
              where t.id = :id and t.paymentId is null
-               and t.status <> com.playtomic.tests.wallet.core.TransactionStatus.COMPLETED
+               and t.status in (com.playtomic.tests.wallet.core.TransactionStatus.PENDING,
+                                com.playtomic.tests.wallet.core.TransactionStatus.RECONCILIATION)
             """)
-    int oweRefund(@Param("id") UUID id,
-                  @Param("paymentId") String paymentId,
-                  @Param("reason") String reason,
-                  @Param("now") Instant now);
+    int recordOutcome(@Param("id") UUID id,
+                      @Param("status") TransactionStatus status,
+                      @Param("paymentId") String paymentId,
+                      @Param("reason") String reason,
+                      @Param("now") Instant now);
 
-    /** Fails the transactions that have been pending since before the given moment. */
-    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Modifying(clearAutomatically = true)
     @Query("""
             update WalletTransaction t
-               set t.status = com.playtomic.tests.wallet.core.TransactionStatus.FAILED,
+               set t.status = com.playtomic.tests.wallet.core.TransactionStatus.RECONCILIATION,
                    t.failureReason = :reason, t.updatedAt = :now
              where t.status = com.playtomic.tests.wallet.core.TransactionStatus.PENDING
                and t.createdAt < :before
             """)
-    int failPendingSince(@Param("before") Instant before,
+    int flagPendingSince(@Param("before") Instant before,
                          @Param("reason") String reason,
                          @Param("now") Instant now);
-
-    /** Replaces the reason of a failed transaction, only if it still has the expected one. */
-    @Modifying(flushAutomatically = true, clearAutomatically = true)
-    @Query("""
-            update WalletTransaction t
-               set t.failureReason = :to, t.updatedAt = :now
-             where t.id = :id and t.status = com.playtomic.tests.wallet.core.TransactionStatus.FAILED
-               and t.failureReason = :from
-            """)
-    int changeFailureReason(@Param("id") UUID id,
-                            @Param("from") String from,
-                            @Param("to") String to,
-                            @Param("now") Instant now);
 }

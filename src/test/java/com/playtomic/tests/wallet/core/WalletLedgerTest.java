@@ -46,6 +46,7 @@ class WalletLedgerTest {
     @Autowired WalletRepository wallets;
     @Autowired WalletTransactionRepository transactions;
 
+    final String paymentId = UUID.randomUUID().toString();
     UUID walletId;
 
     @BeforeEach
@@ -77,10 +78,10 @@ class WalletLedgerTest {
     void completingADepositCreditsTheWallet() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
 
-        WalletTransaction completed = ledger.completeDeposit(deposit, "payment-1").orElseThrow();
+        WalletTransaction completed = ledger.completeDeposit(deposit, paymentId).orElseThrow();
 
         assertThat(completed.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
-        assertThat(completed.getPaymentId()).isEqualTo("payment-1");
+        assertThat(completed.getPaymentId()).isEqualTo(paymentId);
         assertThat(balance()).isEqualByComparingTo("25.00");
     }
 
@@ -88,8 +89,8 @@ class WalletLedgerTest {
     void completingTheSameDepositTwiceCreditsOnce() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
 
-        assertThat(ledger.completeDeposit(deposit, "payment-1")).isPresent();
-        assertThat(ledger.completeDeposit(deposit, "payment-1")).isPresent();
+        assertThat(ledger.completeDeposit(deposit, paymentId)).isPresent();
+        assertThat(ledger.completeDeposit(deposit, paymentId)).isPresent();
 
         assertThat(balance()).isEqualByComparingTo("25.00");
     }
@@ -98,10 +99,10 @@ class WalletLedgerTest {
     void aFailedDepositCanNotBeCompletedLater() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
 
-        assertThat(ledger.failDeposit(deposit, null, "amount_too_small")).isTrue();
+        assertThat(ledger.failDeposit(deposit, "amount_too_small")).isTrue();
 
         // The caller is told that it was not completed, so it knows it holds a charge that was not credited.
-        assertThat(ledger.completeDeposit(deposit, "payment-1")).isEmpty();
+        assertThat(ledger.completeDeposit(deposit, paymentId)).isEmpty();
         assertThat(statusOf(deposit)).isEqualTo(TransactionStatus.FAILED);
         assertThat(balance()).isEqualByComparingTo("0.00");
     }
@@ -110,52 +111,52 @@ class WalletLedgerTest {
     void aChargeThatWasNotCreditedIsOwedOnAPendingDeposit() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
 
-        assertThat(ledger.oweRefund(deposit, "payment-1", "refund_pending")).isTrue();
+        assertThat(ledger.oweRefund(deposit, paymentId)).isTrue();
 
         WalletTransaction after = transactions.findById(deposit.getId()).orElseThrow();
-        assertThat(after.getStatus()).isEqualTo(TransactionStatus.FAILED);
-        assertThat(after.getFailureReason()).isEqualTo("refund_pending");
-        assertThat(after.getPaymentId()).isEqualTo("payment-1");
+        assertThat(after.getStatus()).isEqualTo(TransactionStatus.REFUND_PENDING);
+        assertThat(after.getFailureReason()).isEqualTo(DepositService.REFUND_PENDING);
+        assertThat(after.getPaymentId()).isEqualTo(paymentId);
     }
 
     @Test
     void aChargeThatArrivesAfterTheDepositWasGivenUpIsOwedToo() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
-        ledger.failDeposit(deposit, null, "charge_unconfirmed");
+        ledger.requestReconciliation(deposit, null, "charge_unconfirmed");
 
-        assertThat(ledger.completeDeposit(deposit, "payment-1")).isEmpty();
-        assertThat(ledger.oweRefund(deposit, "payment-1", "refund_pending")).isTrue();
+        assertThat(ledger.completeDeposit(deposit, paymentId)).isEmpty();
+        assertThat(ledger.oweRefund(deposit, paymentId)).isTrue();
 
         WalletTransaction after = transactions.findById(deposit.getId()).orElseThrow();
-        assertThat(after.getFailureReason()).isEqualTo("refund_pending");
-        assertThat(after.getPaymentId()).isEqualTo("payment-1");
+        assertThat(after.getFailureReason()).isEqualTo(DepositService.REFUND_PENDING);
+        assertThat(after.getPaymentId()).isEqualTo(paymentId);
         assertThat(balance()).isEqualByComparingTo("0.00");
     }
 
     @Test
     void nothingIsOwedOnACompletedDeposit() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
-        ledger.completeDeposit(deposit, "payment-1");
+        ledger.completeDeposit(deposit, paymentId);
 
-        assertThat(ledger.oweRefund(deposit, "payment-1", "refund_pending")).isFalse();
+        assertThat(ledger.oweRefund(deposit, paymentId)).isFalse();
         assertThat(statusOf(deposit)).isEqualTo(TransactionStatus.COMPLETED);
         assertThat(balance()).isEqualByComparingTo("25.00");
     }
 
     @Test
-    void depositsPendingForTooLongAreFailedAndTheOthersAreLeftAlone() {
+    void onlyOverdueDepositsAreFlaggedForReconciliation() {
         WalletTransaction abandoned = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
         WalletTransaction completed = ledger.openDeposit(walletId, "key-2", AMOUNT).orElseThrow();
         ledger.completeDeposit(completed, "payment-2");
 
         // Nothing is that old yet.
-        ledger.failDepositsPendingSince(Instant.now().minus(Duration.ofMinutes(2)), "charge_unconfirmed");
+        ledger.flagDepositsPendingSince(Instant.now().minus(Duration.ofMinutes(2)));
         assertThat(statusOf(abandoned)).isEqualTo(TransactionStatus.PENDING);
 
-        assertThat(ledger.failDepositsPendingSince(Instant.now().plusSeconds(1), "charge_unconfirmed")).isPositive();
+        assertThat(ledger.flagDepositsPendingSince(Instant.now().plusSeconds(1))).isPositive();
 
         WalletTransaction after = transactions.findById(abandoned.getId()).orElseThrow();
-        assertThat(after.getStatus()).isEqualTo(TransactionStatus.FAILED);
+        assertThat(after.getStatus()).isEqualTo(TransactionStatus.RECONCILIATION);
         assertThat(after.getFailureReason()).isEqualTo("charge_unconfirmed");
         assertThat(statusOf(completed)).isEqualTo(TransactionStatus.COMPLETED);
         assertThat(balance()).isEqualByComparingTo("25.00");
@@ -164,24 +165,33 @@ class WalletLedgerTest {
     @Test
     void aCompletedDepositCanNotBeFailedLater() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
-        ledger.completeDeposit(deposit, "payment-1");
+        ledger.completeDeposit(deposit, paymentId);
 
-        assertThat(ledger.failDeposit(deposit, "payment-1", "refund_pending")).isFalse();
+        assertThat(ledger.failDeposit(deposit, "amount_too_small")).isFalse();
         assertThat(balance()).isEqualByComparingTo("25.00");
     }
 
     @Test
-    void theReasonOfAFailedDepositOnlyChangesFromTheExpectedOne() {
+    void onlyAnOutstandingRefundCanBeConfirmed() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
-        ledger.failDeposit(deposit, "payment-1", "refund_pending");
+        assertThat(ledger.confirmRefund(deposit, paymentId)).isFalse();
+        assertThat(ledger.oweRefund(deposit, paymentId)).isTrue();
+        assertThatThrownBy(() -> ledger.openDeposit(walletId, "key-2", AMOUNT))
+                .isInstanceOf(IdempotencyConflictException.class);
+        assertThat(ledger.confirmRefund(deposit, "another-payment")).isFalse();
+        assertThat(ledger.confirmRefund(deposit, paymentId)).isTrue();
+        assertThat(ledger.confirmRefund(deposit, paymentId)).isFalse();
+        assertThat(statusOf(deposit)).isEqualTo(TransactionStatus.REFUNDED);
+        assertThat(ledger.openDeposit(walletId, "key-2", AMOUNT)).isPresent();
+    }
 
-        assertThat(ledger.changeFailureReason(deposit, "something_else", "refunded")).isFalse();
-        assertThat(ledger.changeFailureReason(deposit, "refund_pending", "refunded")).isTrue();
-
-        WalletTransaction after = transactions.findById(deposit.getId()).orElseThrow();
-        assertThat(after.getStatus()).isEqualTo(TransactionStatus.FAILED);
-        assertThat(after.getFailureReason()).isEqualTo("refunded");
-        assertThat(after.getPaymentId()).isEqualTo("payment-1");
+    @Test
+    void aLateRejectionClearsTheReconciliationHold() {
+        WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
+        ledger.requestReconciliation(deposit, null, DepositService.CHARGE_UNCONFIRMED);
+        assertThat(ledger.failDeposit(deposit, "amount_too_small")).isTrue();
+        assertThat(statusOf(deposit)).isEqualTo(TransactionStatus.FAILED);
+        assertThat(ledger.openDeposit(walletId, "key-2", AMOUNT)).isPresent();
     }
 
     @Test
@@ -310,7 +320,7 @@ class WalletLedgerTest {
 
     private WalletTransaction fund(String amount) {
         WalletTransaction deposit = ledger.openDeposit(walletId, "funding", new BigDecimal(amount)).orElseThrow();
-        return ledger.completeDeposit(deposit, "payment-0").orElseThrow();
+        return ledger.completeDeposit(deposit, paymentId).orElseThrow();
     }
 
     private TransactionStatus statusOf(WalletTransaction transaction) {

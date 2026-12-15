@@ -60,7 +60,7 @@ class WalletController {
     }
 
     @Operation(summary = "List the transactions of the wallet, newest first",
-            description = "Deposits that failed or are still pending are listed too, with their status.")
+            description = "Includes pending deposits, reconciliation cases, failures and refund outcomes.")
     @ApiResponse(responseCode = "200", description = "One page of transactions")
     @ApiResponse(responseCode = "400", ref = OpenApiConfig.INVALID_REQUEST)
     @ApiResponse(responseCode = "404", ref = OpenApiConfig.WALLET_NOT_FOUND)

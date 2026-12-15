@@ -63,7 +63,7 @@ public class StripeServiceTest {
 
         Payment payment = s.charge("4242 4242 4242 4242", new BigDecimal(15));
 
-        Assertions.assertEquals("payment-1", payment.getId());
+        Assertions.assertEquals("payment-1", payment.id());
         stripe.verify(postRequestedFor(urlEqualTo("/charges"))
                 .withRequestBody(equalToJson("{\"credit_card\": \"4242 4242 4242 4242\", \"amount\": 15}")));
     }
@@ -95,7 +95,7 @@ public class StripeServiceTest {
     }
 
     @Test
-    public void test_any_other_4xx_means_stripe_refused_the_request() {
+    public void test_explicit_request_rejections() {
         for (int status : new int[] {400, 401, 404, 429}) {
             stripe.stubFor(post("/charges").willReturn(aResponse().withStatus(status)));
 
@@ -143,10 +143,35 @@ public class StripeServiceTest {
 
     @Test
     public void test_refund_calls_the_refunds_endpoint_of_the_payment() {
-        stripe.stubFor(post("/payments/payment-1/refunds").willReturn(okJson("{\"id\": \"refund-1\"}")));
+        stripe.stubFor(post("/payments/payment-1/refunds").willReturn(okJson("{\"id\": \"refund-1\", \"payment_id\": \"payment-1\", \"amount\": 15}")));
 
-        s.refund("payment-1");
+        s.refund("payment-1", new BigDecimal("15.00"));
 
         stripe.verify(postRequestedFor(urlEqualTo("/payments/payment-1/refunds")));
+    }
+
+    @Test
+    void requiresTheConfirmedAmountAndFinalHttpStatus() {
+        for (String body : new String[] {"{\"id\":\"p\"}", "{\"id\":\"p\",\"amount\":10}"}) {
+            stripe.stubFor(post("/charges").willReturn(okJson(body)));
+            var error = Assertions.assertThrows(StripeService.UnconfirmedPayment.class,
+                    () -> s.charge("4242424242424242", new BigDecimal("15")));
+            Assertions.assertEquals("p", error.paymentId);
+        }
+        stripe.stubFor(post("/charges").willReturn(okJson("{\"id\":\"p\",\"amount\":15}").withStatus(202)));
+        Assertions.assertThrows(StripeService.UnconfirmedPayment.class,
+                () -> s.charge("4242424242424242", new BigDecimal("15")));
+    }
+
+    @Test
+    void anIncompleteOrMismatchedRefundIsUnconfirmed() {
+        for (String body : new String[] {"{}", "{\"id\":\"\",\"payment_id\":\"p\",\"amount\":15}",
+                "{\"id\":\"r\",\"payment_id\":\"other\",\"amount\":15}",
+                "{\"id\":\"r\",\"payment_id\":\"p\",\"amount\":10}"}) {
+            stripe.stubFor(post("/payments/p/refunds").willReturn(okJson(body)));
+            Assertions.assertThrows(StripeServiceException.class, () -> s.refund("p", new BigDecimal("15")), body);
+        }
+        stripe.stubFor(post("/payments/p/refunds").willReturn(aResponse().withStatus(202)));
+        Assertions.assertThrows(StripeServiceException.class, () -> s.refund("p", new BigDecimal("15")));
     }
 }

@@ -4,24 +4,52 @@ import com.playtomic.tests.wallet.core.PaymentGateway;
 import com.playtomic.tests.wallet.core.PaymentGatewayException;
 import com.playtomic.tests.wallet.core.PaymentGatewayUnavailableException;
 import com.playtomic.tests.wallet.core.PaymentRejectedException;
-import lombok.RequiredArgsConstructor;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.concurrent.Semaphore;
 
 /** Stripe as the wallet's payments platform: delegates to {@link StripeService} and translates its errors. */
 @Component
-@RequiredArgsConstructor
 class StripePaymentGateway implements PaymentGateway {
 
     static final String AMOUNT_TOO_SMALL = "amount_too_small";
 
     private final StripeService stripe;
+    private final Semaphore slots;
+    private final CircuitBreaker charges = CircuitBreaker.of("stripe-charges", CircuitBreakerConfig.custom()
+            .slidingWindowSize(20)
+            .minimumNumberOfCalls(10)
+            .failureRateThreshold(50)
+            .waitDurationInOpenState(Duration.ofSeconds(30))
+            .permittedNumberOfCallsInHalfOpenState(2)
+            .ignoreExceptions(StripeAmountTooSmallException.class)
+            .build());
+
+    StripePaymentGateway(StripeService stripe, @Value("${stripe.simulator.max-concurrent-calls}") int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("Stripe concurrency must be positive");
+        }
+        this.stripe = stripe;
+        this.slots = new Semaphore(limit);
+    }
 
     @Override
     public String charge(String creditCardNumber, BigDecimal amount) {
+        if (!slots.tryAcquire()) {
+            throw new PaymentGatewayUnavailableException("Stripe concurrency limit reached", null);
+        }
         try {
-            return stripe.charge(creditCardNumber, amount).getId();
+            return charges.executeSupplier(() -> stripe.charge(creditCardNumber, amount)).id();
+        } catch (CallNotPermittedException e) {
+            throw new PaymentGatewayUnavailableException("Stripe circuit is open", e);
+        } catch (StripeService.UnconfirmedPayment e) {
+            throw new PaymentGatewayException(e.getMessage(), e, e.paymentId);
         } catch (StripeAmountTooSmallException e) {
             throw new PaymentRejectedException(AMOUNT_TOO_SMALL, "the amount is too small");
         } catch (StripeRequestRejectedException e) {
@@ -31,15 +59,23 @@ class StripePaymentGateway implements PaymentGateway {
             throw new PaymentGatewayUnavailableException("Stripe could not be reached", e);
         } catch (StripeServiceException e) {
             throw new PaymentGatewayException("Stripe did not confirm the charge", e);
+        } finally {
+            slots.release();
         }
     }
 
     @Override
-    public void refund(String paymentId) {
+    public void refund(String paymentId, BigDecimal amount) {
+        // Refunds share the concurrency budget but remain possible while the charge circuit is open.
+        if (!slots.tryAcquire()) {
+            throw new PaymentGatewayException("Stripe concurrency limit reached", null);
+        }
         try {
-            stripe.refund(paymentId);
+            stripe.refund(paymentId, amount);
         } catch (StripeServiceException e) {
             throw new PaymentGatewayException("Stripe did not confirm the refund", e);
+        } finally {
+            slots.release();
         }
     }
 }

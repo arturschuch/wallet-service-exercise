@@ -27,5 +27,5 @@ public interface PaymentGateway {
      *
      * @throws PaymentGatewayException when the platform failed or did not answer.
      */
-    void refund(String paymentId);
+    void refund(String paymentId, BigDecimal amount);
 }
