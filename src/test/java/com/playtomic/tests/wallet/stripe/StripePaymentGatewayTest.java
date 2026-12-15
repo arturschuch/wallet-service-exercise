@@ -10,6 +10,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -33,7 +34,7 @@ class StripePaymentGatewayTest {
 
     @BeforeEach
     void setUp() {
-        gateway = new StripePaymentGateway(stripe, 1);
+        gateway = new StripePaymentGateway(stripe, 1, Duration.ZERO);
     }
 
     @Test
@@ -111,7 +112,7 @@ class StripePaymentGatewayTest {
     }
 
     @Test
-    void aBusyGatewayFailsFastAndReleasesCapacity() throws Exception {
+    void zeroWaitRejectsImmediatelyAndReleasesCapacity() throws Exception {
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         when(stripe.charge(CARD, AMOUNT)).thenAnswer(invocation -> {

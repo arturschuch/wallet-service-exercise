@@ -324,7 +324,7 @@ public class WalletApplicationIT {
     }
 
     @Test
-    void aChargeWithAnUnknownOutcomeIsNeitherCreditedNorRetried() {
+    void anUnconfirmedChargeReplaysAcrossInstancesAndAllowsANewDepositOfTheSameAmount() {
         stripe.stubFor(post("/charges").willReturn(aResponse().withStatus(500)));
         String walletId = createWallet();
 
@@ -337,8 +337,15 @@ public class WalletApplicationIT {
 
         assertThat(balanceOf(walletId)).isEqualByComparingTo("0.00");
         assertThat(history(walletId, "").get("items").get(0).get("status").asText()).isEqualTo("RECONCILIATION");
-        assertThat(deposit(walletId, "new-key", "25.00").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
+
+        stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")));
+        assertThat(deposit(walletId, "new-key", "25.00").getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(deposit(walletId, "key-1", "25.00").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+        assertThat(balanceOf(walletId)).isEqualByComparingTo("25.00");
+        assertThat(history(walletId, "").get("items")).extracting(item -> item.get("status").asText())
+                .containsExactlyInAnyOrder("RECONCILIATION", "COMPLETED");
+        stripe.verify(2, postRequestedFor(urlEqualTo("/charges")));
     }
 
     @Test
@@ -346,7 +353,7 @@ public class WalletApplicationIT {
         stripe.stubFor(post("/charges").willReturn(okJson("{\"id\":\"mismatch\",\"amount\":10}")));
         String wallet = createWallet();
         assertThat(deposit(wallet, "first", "25.00").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
-        assertThat(deposit(wallet, "retry", "25.00").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(deposit(wallet, "first", "25.00").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
         assertThat(history(wallet, "").at("/items/0/status").asText()).isEqualTo("RECONCILIATION");
         assertThat(deposit(wallet, "other", "10.00").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
         assertThat(balanceOf(wallet)).isEqualByComparingTo("0.00");
@@ -387,9 +394,6 @@ public class WalletApplicationIT {
         assertThat(balanceOf(walletId)).isEqualByComparingTo("0.00");
         assertThat(history(walletId, "").at("/items/0/status").asText())
                 .isEqualTo(confirmed ? "REFUNDED" : "REFUND_PENDING");
-        if (!confirmed) {
-            assertThat(deposit(walletId, "another-key", "25.00").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
-        }
         // And the key answers the same, without charging again.
         assertThat(deposit(walletId, "key-1", "25.00").getBody()).isEqualTo(late.getBody());
         stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
@@ -480,10 +484,11 @@ public class WalletApplicationIT {
         assertThat(history(walletId, "").at("/items/0/status").asText())
                 .isEqualTo(confirmed ? "REFUNDED" : "REFUND_PENDING");
         assertThat(balanceOf(walletId)).isEqualByComparingTo("0.00");
-        if (!confirmed) {
-            assertThat(deposit(walletId, "new-key", "25").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
-        }
         stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
+        stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")));
+        assertThat(deposit(walletId, "new-key", "25").getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(balanceOf(walletId)).isEqualByComparingTo("25");
+        stripe.verify(2, postRequestedFor(urlEqualTo("/charges")));
         stripe.verify(1, postRequestedFor(urlEqualTo(path)));
     }
 
@@ -509,7 +514,6 @@ public class WalletApplicationIT {
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThat(history(walletId, "").at("/items/0/status").asText()).isEqualTo("RECONCILIATION"));
         assertThat(deposit(walletId, "outage", "25").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
-        assertThat(deposit(walletId, "fresh", "25").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(balanceOf(walletId)).isEqualByComparingTo("0");
         stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
         stripe.verify(0, postRequestedFor(urlEqualTo("/payments/" + paymentId + "/refunds")));
@@ -785,6 +789,22 @@ public class WalletApplicationIT {
     // ---------------------------------------------------------------- health
 
     @Test
+    void aShortBurstWaitsForCapacityAndCreditsEachKeyOnce() throws Exception {
+        stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")
+                .withFixedDelay(250)));
+        String walletId = createWallet();
+        try (var limited = startInstance("--stripe.simulator.max-concurrent-calls=1",
+                "--stripe.simulator.slot-wait-timeout=PT2S")) {
+            var client = clientOf(limited.getEnvironment().getRequiredProperty("local.server.port", Integer.class));
+            var statuses = inParallel(3, i -> deposit(client, walletId, "burst-" + i, "25").getStatusCode());
+            assertThat(statuses).hasSize(3).containsOnly(HttpStatus.CREATED);
+            stripe.verify(3, postRequestedFor(urlEqualTo("/charges")));
+            assertThat(balanceOf(walletId)).isEqualByComparingTo("75");
+            assertTheBalanceMatchesTheLedger(walletId);
+        }
+    }
+
+    @Test
     void aSlowChargeLeavesReadsAvailableAndReleasesCapacityAfterTimeout() throws Exception {
         stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")
                 .withFixedDelay(4_000)));
@@ -795,7 +815,7 @@ public class WalletApplicationIT {
         try (var limited = startInstance("--stripe.simulator.max-concurrent-calls=1", "--stripe.simulator.read-timeout=PT2S")) {
             var client = clientOf(limited.getEnvironment().getRequiredProperty("local.server.port", Integer.class));
             var first = CompletableFuture.supplyAsync(() -> deposit(client, walletId, "first", "25.00"));
-            var second = CompletableFuture.supplyAsync(() -> deposit(client, walletId, "second", "30.00"));
+            var second = CompletableFuture.supplyAsync(() -> deposit(client, walletId, "second", "25.00"));
 
             var refused = first.applyToEither(second, response -> response).get(5, TimeUnit.SECONDS);
             assertThat(refused.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
@@ -810,8 +830,14 @@ public class WalletApplicationIT {
                     .containsExactlyInAnyOrder("FAILED", "RECONCILIATION");
 
             stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")));
-            assertThat(deposit(client, walletId, "recovered", "15.00").getStatusCode()).isEqualTo(HttpStatus.CREATED);
-            assertThat(balanceOf(walletId)).isEqualByComparingTo("15");
+            // The other instance replays both outcomes, even after the provider recovers.
+            assertThat(deposit(walletId, "first", "25.00").getStatusCode()).isEqualTo(responses.get(0).getStatusCode());
+            assertThat(deposit(walletId, "second", "25.00").getStatusCode()).isEqualTo(responses.get(1).getStatusCode());
+            stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
+
+            assertThat(deposit(client, walletId, "recovered", "25.00").getStatusCode()).isEqualTo(HttpStatus.CREATED);
+            stripe.verify(2, postRequestedFor(urlEqualTo("/charges")));
+            assertThat(balanceOf(walletId)).isEqualByComparingTo("25");
             assertTheBalanceMatchesTheLedger(walletId);
         }
     }
@@ -823,8 +849,7 @@ public class WalletApplicationIT {
         try (var isolated = startInstance()) {
             var client = clientOf(isolated.getEnvironment().getRequiredProperty("local.server.port", Integer.class));
             for (int i = 0; i < 10; i++) {
-                // Each unresolved deposit holds its own amount.
-                var failed = deposit(client, walletId, "outage-" + i, Integer.toString(10 + i));
+                var failed = deposit(client, walletId, "outage-" + i, "25");
                 assertThat(failed.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
             }
             stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")));

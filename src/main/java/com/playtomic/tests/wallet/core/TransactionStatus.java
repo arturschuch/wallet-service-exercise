@@ -4,7 +4,7 @@ public enum TransactionStatus {
     PENDING,
     COMPLETED,
     FAILED,
-    /** The charge needs review before another deposit of this amount is safe. */
+    /** The provider outcome needs review. Replaying the key must never send a second charge. */
     RECONCILIATION,
     REFUND_PENDING,
     REFUNDED

@@ -32,13 +32,7 @@ class WalletLedger {
     @Transactional
     public Optional<WalletTransaction> openDeposit(UUID walletId, String idempotencyKey, BigDecimal amount) {
         requireWallet(walletId);
-        Optional<WalletTransaction> deposit = recorded(WalletTransaction.pendingDeposit(walletId, idempotencyKey, amount));
-        // Existing keys still replay. Rolling back a blocked insert leaves the new key unused.
-        if (deposit.isPresent() && transactions.hasUnresolvedDeposit(walletId, amount)) {
-            throw new IdempotencyConflictException(
-                    "A deposit of this amount is awaiting reconciliation. Check its status before trying again.");
-        }
-        return deposit;
+        return recorded(WalletTransaction.pendingDeposit(walletId, idempotencyKey, amount));
     }
 
     /**

@@ -85,13 +85,6 @@ interface WalletTransactionRepository extends JpaRepository<WalletTransaction, U
 
     long countByStatus(TransactionStatus status);
 
-    @Query(nativeQuery = true, value = """
-            select exists (select 1 from wallet_transaction
-              where wallet_id = :walletId and amount = :amount
-                and status in ('RECONCILIATION', 'REFUND_PENDING'))
-            """)
-    boolean hasUnresolvedDeposit(@Param("walletId") UUID walletId, @Param("amount") BigDecimal amount);
-
     /** A late answer may resolve a deposit the scheduler already flagged for review. */
     @Modifying(clearAutomatically = true)
     @Query("""

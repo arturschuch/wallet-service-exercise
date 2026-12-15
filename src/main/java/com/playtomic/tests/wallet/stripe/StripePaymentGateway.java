@@ -13,6 +13,7 @@ import org.springframework.stereotype.Component;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 /** Stripe as the wallet's payments platform: delegates to {@link StripeService} and translates its errors. */
 @Component
@@ -22,6 +23,7 @@ class StripePaymentGateway implements PaymentGateway {
 
     private final StripeService stripe;
     private final Semaphore slots;
+    private final long slotWaitNanos;
     private final CircuitBreaker charges = CircuitBreaker.of("stripe-charges", CircuitBreakerConfig.custom()
             .slidingWindowSize(20)
             .minimumNumberOfCalls(10)
@@ -31,17 +33,33 @@ class StripePaymentGateway implements PaymentGateway {
             .ignoreExceptions(StripeAmountTooSmallException.class)
             .build());
 
-    StripePaymentGateway(StripeService stripe, @Value("${stripe.simulator.max-concurrent-calls}") int limit) {
+    StripePaymentGateway(StripeService stripe,
+                         @Value("${stripe.simulator.max-concurrent-calls}") int limit,
+                         @Value("${stripe.simulator.slot-wait-timeout}") Duration slotWait) {
         if (limit < 1) {
             throw new IllegalArgumentException("Stripe concurrency must be positive");
         }
+        if (slotWait.isNegative()) {
+            throw new IllegalArgumentException("Stripe slot wait cannot be negative");
+        }
         this.stripe = stripe;
-        this.slots = new Semaphore(limit);
+        this.slots = new Semaphore(limit, true);
+        this.slotWaitNanos = slotWait.toNanos();
+    }
+
+    // Wait outside the database transaction. A short burst can drain without overwhelming Stripe.
+    private boolean acquireSlot() {
+        try {
+            return slots.tryAcquire(slotWaitNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     @Override
     public String charge(String creditCardNumber, BigDecimal amount) {
-        if (!slots.tryAcquire()) {
+        if (!acquireSlot()) {
             throw new PaymentGatewayUnavailableException("Stripe concurrency limit reached", null);
         }
         try {
@@ -67,7 +85,7 @@ class StripePaymentGateway implements PaymentGateway {
     @Override
     public void refund(String paymentId, BigDecimal amount) {
         // Refunds share the concurrency budget but remain possible while the charge circuit is open.
-        if (!slots.tryAcquire()) {
+        if (!acquireSlot()) {
             throw new PaymentGatewayException("Stripe concurrency limit reached", null);
         }
         try {
