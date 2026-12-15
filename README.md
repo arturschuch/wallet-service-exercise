@@ -1,8 +1,9 @@
 # Wallet service
 
 My solution to the [Playtomic backend exercise](#the-exercise-as-it-was-given). The two required operations are
-reading a wallet and topping it up by card. I also implemented purchases, full refunds and transaction history
-to test what happens when several requests compete for the same balance.
+reading a wallet and topping it up by card. The API calls a top-up a **deposit** (`POST /wallets/{walletId}/deposits`).
+I also implemented purchases, full refunds and transaction history to test what happens when several requests
+compete for the same balance.
 
 ```mermaid
 flowchart LR
@@ -49,13 +50,29 @@ curl -fsS "$api/wallets/$wallet_id" | jq '{balance, currency}'
 ```
 
 Both responses should show the same transaction ID and `COMPLETED`. The final balance should be **€25**.
-Use the same key when retrying a request whose response you lost.
+Use the same key when retrying a request whose response you lost. A new key starts a separate deposit
+and can charge the card again, even for the same amount.
 
 To try this across JVMs, start a second instance in another terminal. Then change `api` to
 `http://localhost:8091` and rerun just the deposit loop and balance check with the same `wallet_id`.
 
 ```sh
 mvn spring-boot:run -Dspring-boot.run.arguments=--server.port=8091
+```
+
+## Inspect deposit metrics locally
+
+Only health is exposed by default. To include metrics for a local run, start the API with these arguments
+in place of the usual start command. The management port listens only on loopback.
+
+```sh
+mvn spring-boot:run -Dspring-boot.run.arguments="--management.server.port=9090 --management.server.address=127.0.0.1 --management.endpoints.web.exposure.include=health,metrics"
+```
+
+In another terminal, query an individual status. The other available tags are `PENDING` and `REFUND_PENDING`.
+
+```sh
+curl -fsS 'http://127.0.0.1:9090/actuator/metrics/wallet.deposits?tag=status:RECONCILIATION'
 ```
 
 ## Run the tests
