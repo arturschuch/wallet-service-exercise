@@ -23,6 +23,7 @@
 		<maven.compiler.target>${java.version}</maven.compiler.target>
 		<springdoc.version>2.5.0</springdoc.version>
 		<wiremock.version>3.9.1</wiremock.version>
+		<testcontainers.version>1.21.4</testcontainers.version>
 	</properties>
 
 
