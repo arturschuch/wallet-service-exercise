@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
@@ -23,25 +24,32 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.web.client.ResourceAccessException;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.math.BigDecimal;
+import java.net.SocketTimeoutException;
+import java.sql.Connection;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
 
@@ -54,6 +62,8 @@ import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Everything a wallet goes through, tested end to end, as close to production as a test gets:
@@ -62,9 +72,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * - one real PostgreSQL shared by both, started with Docker by Testcontainers;
  * - WireMock standing in for the payments platform.
  *
- * Every scenario talks to the application over HTTP only, and its requests alternate between
- * the two instances. So whatever keeps a wallet consistent has to hold across instances:
- * it cannot be a lock or a cache inside one of them.
+ * Requests alternate between the two instances. Failure tests also use PostgreSQL to pause or
+ * reject a write at a specific point after Stripe receives the charge.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles(profiles = "test")
@@ -106,22 +115,30 @@ public class WalletApplicationIT {
 
     @BeforeAll
     static void startTheSecondInstance() {
-        secondInstance = new SpringApplicationBuilder(WalletApplication.class)
-                .profiles("test")
-                .run("--server.port=0",
-                        "--spring.datasource.url=" + postgres.getJdbcUrl(),
-                        "--spring.datasource.username=" + postgres.getUsername(),
-                        "--spring.datasource.password=" + postgres.getPassword(),
-                        "--stripe.simulator.charges-uri=" + stripe.baseUrl() + "/charges",
-                        "--stripe.simulator.refunds-uri=" + stripe.baseUrl() + "/payments/{payment_id}/refunds",
-                        "--wallet.deposit.pending-timeout=" + PENDING_TIMEOUT,
-                        "--wallet.deposit.abandoned-check-interval=" + ABANDONED_CHECK_INTERVAL);
+        secondInstance = startInstance();
+    }
+
+    private static ConfigurableApplicationContext startInstance(String... settings) {
+        List<String> arguments = new ArrayList<>(List.of(
+                "--server.port=0",
+                "--spring.datasource.url=" + postgres.getJdbcUrl(),
+                "--spring.datasource.username=" + postgres.getUsername(),
+                "--spring.datasource.password=" + postgres.getPassword(),
+                "--stripe.simulator.charges-uri=" + stripe.baseUrl() + "/charges",
+                "--stripe.simulator.refunds-uri=" + stripe.baseUrl() + "/payments/{payment_id}/refunds",
+                "--wallet.deposit.pending-timeout=" + PENDING_TIMEOUT,
+                "--wallet.deposit.abandoned-check-interval=" + ABANDONED_CHECK_INTERVAL));
+        arguments.addAll(List.of(settings));
+        return new SpringApplicationBuilder(WalletApplication.class).profiles("test").run(arguments.toArray(String[]::new));
     }
 
     @AfterAll
     static void stopTheSecondInstance() {
         secondInstance.close();
     }
+
+    @Autowired
+    JdbcTemplate database;
 
     @LocalServerPort
     int firstInstancePort;
@@ -401,6 +418,122 @@ public class WalletApplicationIT {
     }
 
     @Test
+    void aClientTimeoutDuringCreditIsSafeToReplayOnTheOtherInstance() throws Exception {
+        String walletId = createWallet();
+        TestRestTemplate impatient = new TestRestTemplate(new RestTemplateBuilder()
+                .rootUri("http://localhost:" + firstInstancePort)
+                .setReadTimeout(Duration.ofSeconds(1)));
+        var request = json(Map.of("credit_card", CARD, "amount", 25), "slow-credit");
+
+        // This lock permits the foreign key check when opening the deposit, but blocks the balance update.
+        try (Connection blocker = postgres.createConnection("")) {
+            blocker.setAutoCommit(false);
+            try (var lock = blocker.prepareStatement("select id from wallet where id = ? for no key update")) {
+                lock.setObject(1, UUID.fromString(walletId));
+                lock.execute();
+                assertThatThrownBy(() -> impatient.postForEntity("/wallets/" + walletId + "/deposits", request, JsonNode.class))
+                        .isInstanceOf(ResourceAccessException.class).hasRootCauseInstanceOf(SocketTimeoutException.class);
+                stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
+                assertThat(balanceOf(walletId)).isEqualByComparingTo("0.00");
+                assertThat(history(walletId, "").at("/items/0/status").asText()).isEqualTo("PENDING");
+            } finally {
+                blocker.rollback();
+            }
+        }
+
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(balanceOf(walletId)).isEqualByComparingTo("25"));
+        var replay = instances.get(1).postForEntity("/wallets/" + walletId + "/deposits", request, JsonNode.class);
+        assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(history(walletId, "").get("items")).hasSize(1);
+        assertTheBalanceMatchesTheLedger(walletId);
+        stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"confirmed", "connection-reset", "provider-error", "wrong-payment"})
+    void aRolledBackCreditReservesOneRefundAndRetainsThePaymentId(String outcome) {
+        String walletId = createWallet();
+        String paymentId = UUID.randomUUID().toString();
+        String path = "/payments/" + paymentId + "/refunds";
+        stripe.stubFor(post("/charges").willReturn(okJson("{\"id\":\"" + paymentId + "\",\"amount\":25}")));
+        stripe.stubFor(post(path).willReturn(switch (outcome) {
+            case "confirmed" -> okJson("{\"id\":\"r\",\"payment_id\":\"" + paymentId + "\",\"amount\":25}");
+            case "connection-reset" -> aResponse().withFault(Fault.CONNECTION_RESET_BY_PEER);
+            case "provider-error" -> aResponse().withStatus(500);
+            case "wrong-payment" -> okJson("{\"id\":\"r\",\"payment_id\":\"another\",\"amount\":25}");
+            default -> throw new IllegalArgumentException(outcome);
+        }));
+
+        // Roll back the actual transaction after it has updated the ledger, before it can commit the balance.
+        database.execute("alter table wallet add constraint reject_credit check (id <> '"
+                + UUID.fromString(walletId) + "' or balance = 0)");
+        try {
+            assertThat(deposit(walletId, "rollback", "25").getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+        } finally {
+            database.execute("alter table wallet drop constraint reject_credit");
+        }
+
+        assertThat(deposit(walletId, "rollback", "25").getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+        assertThat(database.queryForObject("select payment_id from wallet_transaction where wallet_id = ?",
+                String.class, UUID.fromString(walletId))).isEqualTo(paymentId);
+        boolean confirmed = outcome.equals("confirmed");
+        assertThat(history(walletId, "").at("/items/0/status").asText())
+                .isEqualTo(confirmed ? "REFUNDED" : "REFUND_PENDING");
+        assertThat(balanceOf(walletId)).isEqualByComparingTo("0.00");
+        if (!confirmed) {
+            assertThat(deposit(walletId, "new-key", "25").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        }
+        stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
+        stripe.verify(1, postRequestedFor(urlEqualTo(path)));
+    }
+
+    @Test
+    void settlementOutageLeavesARecoverableIntentAndNeverSendsAnUnrecordedRefund() {
+        String walletId = createWallet();
+        String paymentId = UUID.randomUUID().toString();
+        stripe.stubFor(post("/charges").willReturn(okJson("{\"id\":\"" + paymentId + "\",\"amount\":25}")));
+
+        // Simulate losing the ability to write both the credit and its compensation after the charge.
+        database.execute("alter table wallet_transaction add constraint reject_settlement check (wallet_id <> '"
+                + UUID.fromString(walletId) + "' or status = 'PENDING')");
+        try {
+            assertThat(deposit(walletId, "outage", "25").getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+            assertThat(history(walletId, "").at("/items/0/status").asText()).isEqualTo("PENDING");
+            assertThat(deposit(walletId, "outage", "25").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        } finally {
+            database.execute("alter table wallet_transaction drop constraint reject_settlement");
+        }
+
+        database.update("update wallet_transaction set created_at = now() - interval '1 minute' where wallet_id = ?",
+                UUID.fromString(walletId));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertThat(history(walletId, "").at("/items/0/status").asText()).isEqualTo("RECONCILIATION"));
+        assertThat(deposit(walletId, "outage", "25").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+        assertThat(deposit(walletId, "fresh", "25").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(balanceOf(walletId)).isEqualByComparingTo("0");
+        stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
+        stripe.verify(0, postRequestedFor(urlEqualTo("/payments/" + paymentId + "/refunds")));
+    }
+
+    @Test
+    void aPurchaseAndDepositRacingForOneKeyCanOnlyMoveMoneyOnce() throws Exception {
+        String walletId = createWallet();
+        assertThat(deposit(walletId, "funding", "100").getStatusCode()).isEqualTo(HttpStatus.CREATED);
+
+        var results = inParallel(2, i -> i == 0
+                ? deposit(walletId, "shared", "25")
+                : purchase(walletId, "shared", "25", "booking"));
+
+        assertThat(results).extracting(ResponseEntity::getStatusCode)
+                .containsExactlyInAnyOrder(HttpStatus.CREATED, HttpStatus.CONFLICT);
+        boolean depositWon = results.get(0).getStatusCode() == HttpStatus.CREATED;
+        assertThat(balanceOf(walletId)).isEqualByComparingTo(depositWon ? "125" : "75");
+        assertThat(history(walletId, "").get("items")).hasSize(2);
+        stripe.verify(depositWon ? 2 : 1, postRequestedFor(urlEqualTo("/charges")));
+        assertTheBalanceMatchesTheLedger(walletId);
+    }
+
+    @Test
     void concurrentDepositsOfTheSameWalletAreAllCredited() throws Exception {
         stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template").withFixedDelay(50)));
         String walletId = createWallet();
@@ -652,6 +785,61 @@ public class WalletApplicationIT {
     // ---------------------------------------------------------------- health
 
     @Test
+    void aSlowChargeLeavesReadsAvailableAndReleasesCapacityAfterTimeout() throws Exception {
+        stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")
+                .withFixedDelay(4_000)));
+        String walletId = createWallet();
+        String path = "/wallets/" + walletId;
+
+        // Isolate the concurrency limit and the breaker from the rest of the scenarios.
+        try (var limited = startInstance("--stripe.simulator.max-concurrent-calls=1", "--stripe.simulator.read-timeout=PT2S")) {
+            var client = clientOf(limited.getEnvironment().getRequiredProperty("local.server.port", Integer.class));
+            var first = CompletableFuture.supplyAsync(() -> deposit(client, walletId, "first", "25.00"));
+            var second = CompletableFuture.supplyAsync(() -> deposit(client, walletId, "second", "30.00"));
+
+            var refused = first.applyToEither(second, response -> response).get(5, TimeUnit.SECONDS);
+            assertThat(refused.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            assertThat(client.getForObject(path, JsonNode.class).get("balance").decimalValue()).isZero();
+            assertThat(first.isDone() && second.isDone()).isFalse();
+
+            var responses = List.of(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS));
+            assertThat(responses).extracting(ResponseEntity::getStatusCode)
+                    .containsExactlyInAnyOrder(HttpStatus.SERVICE_UNAVAILABLE, HttpStatus.BAD_GATEWAY);
+            stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
+            assertThat(history(walletId, "").get("items")).extracting(item -> item.get("status").asText())
+                    .containsExactlyInAnyOrder("FAILED", "RECONCILIATION");
+
+            stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")));
+            assertThat(deposit(client, walletId, "recovered", "15.00").getStatusCode()).isEqualTo(HttpStatus.CREATED);
+            assertThat(balanceOf(walletId)).isEqualByComparingTo("15");
+            assertTheBalanceMatchesTheLedger(walletId);
+        }
+    }
+
+    @Test
+    void anOpenChargeCircuitIsLocalToOneInstance() {
+        stripe.stubFor(post("/charges").willReturn(aResponse().withStatus(500)));
+        String walletId = createWallet();
+        try (var isolated = startInstance()) {
+            var client = clientOf(isolated.getEnvironment().getRequiredProperty("local.server.port", Integer.class));
+            for (int i = 0; i < 10; i++) {
+                // Each unresolved deposit holds its own amount.
+                var failed = deposit(client, walletId, "outage-" + i, Integer.toString(10 + i));
+                assertThat(failed.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+            }
+            stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template")));
+            assertThat(deposit(client, walletId, "open", "25").getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            stripe.verify(10, postRequestedFor(urlEqualTo("/charges")));
+
+            assertThat(deposit(walletId, "healthy", "25").getStatusCode()).isEqualTo(HttpStatus.CREATED);
+            assertThat(client.getForObject("/wallets/" + walletId, JsonNode.class).get("balance").decimalValue())
+                    .isEqualByComparingTo("25");
+            stripe.verify(11, postRequestedFor(urlEqualTo("/charges")));
+            assertTheBalanceMatchesTheLedger(walletId);
+        }
+    }
+
+    @Test
     void eachInstanceReportsItsHealthIncludingTheDatabase() {
         for (TestRestTemplate instance : instances) {
             assertThat(instance.getForObject("/actuator/health", JsonNode.class).get("status").asText()).isEqualTo("UP");
@@ -692,8 +880,13 @@ public class WalletApplicationIT {
     }
 
     private ResponseEntity<JsonNode> deposit(String walletId, String idempotencyKey, String amount) {
+        return deposit(rest(), walletId, idempotencyKey, amount);
+    }
+
+    private ResponseEntity<JsonNode> deposit(TestRestTemplate client, String walletId,
+                                             String idempotencyKey, String amount) {
         Map<String, Object> body = Map.of("credit_card", CARD, "amount", new BigDecimal(amount));
-        return rest().postForEntity("/wallets/" + walletId + "/deposits", json(body, idempotencyKey), JsonNode.class);
+        return client.postForEntity("/wallets/" + walletId + "/deposits", json(body, idempotencyKey), JsonNode.class);
     }
 
     private ResponseEntity<JsonNode> purchase(String walletId, String idempotencyKey, String amount, String reference) {

@@ -133,13 +133,17 @@ Run the suite with `mvn verify`.
 | Web layer | `WalletControllerTest` | JSON contract, validation and status codes of every endpoint, with the services mocked |
 | End to end | `WalletApplicationIT` | Two instances of the application on one PostgreSQL, with WireMock as the payments platform |
 
-The end-to-end test uses the application only through HTTP and sends each request to one instance and the next to
-the other, so nothing in these scenarios can depend on what one instance keeps in memory:
+The end-to-end tests send HTTP requests to instances sharing one PostgreSQL database. Some tests use
+row locks or temporary constraints to interrupt a write after the payment platform receives the charge.
+The availability tests start isolated instances so they can open a circuit or exhaust capacity independently.
 
 - **The life of a wallet**: created empty, deposits, purchases until the money runs out, refunds, and the history.
 - **Failures**: a rejected charge, a refused request, an unknown outcome, a charge without a payment id, a broken
   connection, a charge that arrives after its deposit was given up, repeated and misused keys, not enough funds,
   refunding twice or refunding what is not a purchase.
+- **Interrupted payments** cover client timeouts during credit, a rolled-back credit, an unavailable settlement
+  store and lost or incorrect refund responses. The tests check the payment id, replay behavior and call counts.
+- **Availability** covers balance reads during a slow charge, capacity recovery and routing to a healthy instance.
 - **Concurrency**: 30 deposits of one wallet, 10 deposits with the same key, 20 purchases with money for 10,
   10 refunds of one purchase, and all three operations at once. Afterwards the balance is compared with what the
   ledger adds up to.
