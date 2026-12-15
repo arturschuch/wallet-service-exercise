@@ -65,7 +65,7 @@ class OpenApiConfig {
                         .addResponses(WALLET_NOT_FOUND, problem("The wallet does not exist."))
                         .addResponses(PURCHASE_NOT_FOUND, problem("The wallet does not exist, or it has no such purchase."))
                         .addResponses(IDEMPOTENCY_CONFLICT, problem(
-                                "The key is in use, or a previous deposit of this amount needs reconciliation."))
+                                "The key is still in progress or was used for a different request."))
                         .addResponses(CHARGE_REJECTED, problem(
                                 "The payments platform rejected the charge. Nothing was charged and nothing was added."))
                         .addResponses(INSUFFICIENT_FUNDS, problem("The wallet does not have enough funds. Nothing was spent."))

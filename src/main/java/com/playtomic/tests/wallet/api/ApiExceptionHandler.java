@@ -62,7 +62,8 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     ProblemDetail paymentsPlatformFailed(PaymentGatewayException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY,
                 "The charge needs reconciliation. Nothing was added to the wallet. "
-                        + "Keep the original idempotency key and check the transaction history before retrying.");
+                        + "Keep the original idempotency key and check the transaction history. "
+                        + "A new key can charge the card again.");
     }
 
     @ExceptionHandler(PaymentGatewayUnavailableException.class)

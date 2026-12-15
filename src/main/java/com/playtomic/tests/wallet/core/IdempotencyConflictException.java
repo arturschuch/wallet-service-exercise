@@ -1,6 +1,6 @@
 package com.playtomic.tests.wallet.core;
 
-/** A key conflict or unresolved deposit prevents this request from proceeding. */
+/** The key is still in progress or identifies a different operation. */
 public class IdempotencyConflictException extends RuntimeException {
 
     public IdempotencyConflictException(String message) {

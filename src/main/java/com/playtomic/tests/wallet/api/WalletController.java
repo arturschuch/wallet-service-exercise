@@ -76,7 +76,8 @@ class WalletController {
     @Operation(summary = "Add money to the wallet, charged to a credit card",
             description = """
                     The exercise calls this a top-up. The card is charged through the payments platform and, \
-                    once the charge is confirmed, the amount is added to the balance.""")
+                    once the charge is confirmed, the amount is added to the balance. \
+                    Retry with the original key. A new key can charge the card again, even for the same amount.""")
     @ApiResponse(responseCode = "201", description = "The deposit, completed")
     @ApiResponse(responseCode = "400", ref = OpenApiConfig.INVALID_REQUEST)
     @ApiResponse(responseCode = "404", ref = OpenApiConfig.WALLET_NOT_FOUND)

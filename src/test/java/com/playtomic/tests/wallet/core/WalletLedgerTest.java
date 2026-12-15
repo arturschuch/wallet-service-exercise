@@ -176,17 +176,16 @@ class WalletLedgerTest {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
         assertThat(ledger.confirmRefund(deposit, paymentId)).isFalse();
         assertThat(ledger.oweRefund(deposit, paymentId)).isTrue();
-        assertThatThrownBy(() -> ledger.openDeposit(walletId, "key-2", AMOUNT))
-                .isInstanceOf(IdempotencyConflictException.class);
+        WalletTransaction second = ledger.openDeposit(walletId, "key-2", AMOUNT).orElseThrow();
         assertThat(ledger.confirmRefund(deposit, "another-payment")).isFalse();
         assertThat(ledger.confirmRefund(deposit, paymentId)).isTrue();
         assertThat(ledger.confirmRefund(deposit, paymentId)).isFalse();
         assertThat(statusOf(deposit)).isEqualTo(TransactionStatus.REFUNDED);
-        assertThat(ledger.openDeposit(walletId, "key-2", AMOUNT)).isPresent();
+        assertThat(statusOf(second)).isEqualTo(TransactionStatus.PENDING);
     }
 
     @Test
-    void aLateRejectionClearsTheReconciliationHold() {
+    void aLateRejectionResolvesTheOriginalDeposit() {
         WalletTransaction deposit = ledger.openDeposit(walletId, "key-1", AMOUNT).orElseThrow();
         ledger.requestReconciliation(deposit, null, DepositService.CHARGE_UNCONFIRMED);
         assertThat(ledger.failDeposit(deposit, "amount_too_small")).isTrue();
