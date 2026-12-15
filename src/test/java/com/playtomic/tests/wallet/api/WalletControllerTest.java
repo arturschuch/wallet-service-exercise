@@ -133,10 +133,13 @@ class WalletControllerTest {
     @ParameterizedTest
     @ValueSource(strings = {
             "{\"credit_card\": \"4242\"}",
-            "{\"credit_card\": \"4242\", \"amount\": 0}",
-            "{\"credit_card\": \"4242\", \"amount\": -5}",
-            "{\"credit_card\": \"4242\", \"amount\": 10.001}",
+            "{\"credit_card\": \"4242424242424242\", \"amount\": 0}",
+            "{\"credit_card\": \"4242424242424242\", \"amount\": -5}",
+            "{\"credit_card\": \"4242424242424242\", \"amount\": 10.001}",
             "{\"credit_card\": \" \", \"amount\": 10}",
+            "{\"credit_card\": \"banana\", \"amount\": 10}",
+            "{\"credit_card\": \"4242\", \"amount\": 10}",
+            "{\"credit_card\": \"12345678901234567890\", \"amount\": 10}",
             "{\"amount\": 10}",
             "not json"
     })
@@ -177,7 +180,7 @@ class WalletControllerTest {
 
         mvc.perform(deposit("key-1", "{\"credit_card\": \"" + CARD + "\", \"amount\": 25}"))
                 .andExpect(status().isBadGateway())
-                .andExpect(jsonPath("$.detail").value(containsString("Nothing was added to the wallet and the deposit failed")));
+                .andExpect(jsonPath("$.detail").value(containsString("The charge needs reconciliation")));
     }
 
     @Test

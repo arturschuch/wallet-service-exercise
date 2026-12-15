@@ -8,6 +8,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
@@ -21,6 +23,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -66,8 +69,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles(profiles = "test")
 @Testcontainers
+@DirtiesContext
 public class WalletApplicationIT {
 
+    static final String RECEIPT = """
+            {"id":"{{randomValue type='UUID'}}","amount":{{jsonPath request.body '$.amount'}} }
+            """;
     static final String CARD = "4242 4242 4242 4242";
 
     @Container
@@ -143,7 +150,7 @@ public class WalletApplicationIT {
     void thePaymentsPlatformBehavesLikeTheSimulator() {
         // Low priority, so the stub of a scenario wins over these.
         stripe.stubFor(post("/charges").atPriority(10).willReturn(
-                okJson("{\"id\": \"{{randomValue type='UUID'}}\"}").withTransformers("response-template")));
+                okJson(RECEIPT).withTransformers("response-template")));
         stripe.stubFor(post("/charges").atPriority(9)
                 .withRequestBody(matchingJsonPath("$[?(@.amount < 10)]"))
                 .willReturn(aResponse().withStatus(422)));
@@ -304,7 +311,7 @@ public class WalletApplicationIT {
         stripe.stubFor(post("/charges").willReturn(aResponse().withStatus(500)));
         String walletId = createWallet();
 
-        // The card may have been charged. The deposit fails, and the same key gets the same answer again.
+        // The card may have been charged. Only the original key can replay the outcome.
         ResponseEntity<JsonNode> unconfirmed = deposit(walletId, "key-1", "25.00");
         assertThat(unconfirmed.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
         ResponseEntity<JsonNode> replayed = deposit(walletId, "key-1", "25.00");
@@ -312,25 +319,60 @@ public class WalletApplicationIT {
         assertThat(replayed.getBody()).isEqualTo(unconfirmed.getBody());
 
         assertThat(balanceOf(walletId)).isEqualByComparingTo("0.00");
-        assertThat(history(walletId, "").get("items").get(0).get("status").asText()).isEqualTo("FAILED");
+        assertThat(history(walletId, "").get("items").get(0).get("status").asText()).isEqualTo("RECONCILIATION");
+        assertThat(deposit(walletId, "new-key", "25.00").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
     }
 
     @Test
-    void aChargeThatArrivesAfterItsDepositWasGivenUpIsRefunded() {
-        // The platform takes longer to charge than a pending deposit is waited for in this test.
-        stripe.stubFor(post("/charges").willReturn(okJson("{\"id\": \"late-payment\"}").withFixedDelay(8_000)));
-        stripe.stubFor(post("/payments/late-payment/refunds").willReturn(okJson("{\"id\": \"refund-1\"}")));
+    void aDifferentAmountIsHeldForReviewAndItsPaymentIdCannotBeReused() {
+        stripe.stubFor(post("/charges").willReturn(okJson("{\"id\":\"mismatch\",\"amount\":10}")));
+        String wallet = createWallet();
+        assertThat(deposit(wallet, "first", "25.00").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+        assertThat(deposit(wallet, "retry", "25.00").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(history(wallet, "").at("/items/0/status").asText()).isEqualTo("RECONCILIATION");
+        assertThat(deposit(wallet, "other", "10.00").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+        assertThat(balanceOf(wallet)).isEqualByComparingTo("0.00");
+        stripe.verify(2, postRequestedFor(urlEqualTo("/charges")));
+        stripe.verify(0, postRequestedFor(urlEqualTo("/payments/mismatch/refunds")));
+    }
+
+    @Test
+    void twoWalletsCannotBothCreditOrRefundOnePayment() throws Exception {
+        stripe.stubFor(post("/charges").willReturn(okJson("{\"id\":\"shared\",\"amount\":25}")));
+        List<String> wallets = List.of(createWallet(), createWallet());
+        var results = inParallel(2, i -> deposit(wallets.get(i), "key", "25.00").getStatusCode());
+        assertThat(results).containsExactlyInAnyOrder(HttpStatus.CREATED, HttpStatus.BAD_GATEWAY);
+        assertThat(balanceOf(wallets.get(0)).add(balanceOf(wallets.get(1)))).isEqualByComparingTo("25.00");
+        String losingWallet = wallets.get(results.indexOf(HttpStatus.BAD_GATEWAY));
+        assertThat(history(losingWallet, "").at("/items/0/status").asText()).isEqualTo("RECONCILIATION");
+        stripe.verify(0, postRequestedFor(urlEqualTo("/payments/shared/refunds")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aLateChargeNeedsAConfirmedRefund(boolean confirmed) {
+        String paymentId = UUID.randomUUID().toString();
+        String path = "/payments/" + paymentId + "/refunds";
+        stripe.stubFor(post("/charges").willReturn(
+                okJson("{\"id\":\"" + paymentId + "\",\"amount\":25}").withFixedDelay(8_000)));
+        stripe.stubFor(post(path).willReturn(confirmed
+                ? okJson("{\"id\":\"refund-1\",\"payment_id\":\"" + paymentId + "\",\"amount\":25}")
+                : aResponse().withStatus(202)));
         String walletId = createWallet();
 
-        // Meanwhile the deposit was failed as abandoned, so the charge can not be credited: it is given back.
+        // The scheduler flagged the deposit while the charge was in flight.
         ResponseEntity<JsonNode> late = deposit(walletId, "key-1", "25.00");
         assertThat(late.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
         assertThat(late.getBody().get("detail").asText()).contains("The card was charged but the wallet could not be credited");
-        stripe.verify(1, postRequestedFor(urlEqualTo("/payments/late-payment/refunds")));
+        stripe.verify(1, postRequestedFor(urlEqualTo(path)));
 
         assertThat(balanceOf(walletId)).isEqualByComparingTo("0.00");
-        assertThat(history(walletId, "").get("items").get(0).get("status").asText()).isEqualTo("FAILED");
+        assertThat(history(walletId, "").at("/items/0/status").asText())
+                .isEqualTo(confirmed ? "REFUNDED" : "REFUND_PENDING");
+        if (!confirmed) {
+            assertThat(deposit(walletId, "another-key", "25.00").getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        }
         // And the key answers the same, without charging again.
         assertThat(deposit(walletId, "key-1", "25.00").getBody()).isEqualTo(late.getBody());
         stripe.verify(1, postRequestedFor(urlEqualTo("/charges")));
@@ -345,7 +387,7 @@ public class WalletApplicationIT {
         assertThat(deposit(walletId, "key-1", "25.00").getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
 
         assertThat(balanceOf(walletId)).isEqualByComparingTo("0.00");
-        assertThat(history(walletId, "").get("items").get(0).get("status").asText()).isEqualTo("FAILED");
+        assertThat(history(walletId, "").get("items").get(0).get("status").asText()).isEqualTo("RECONCILIATION");
     }
 
     @Test
@@ -360,7 +402,7 @@ public class WalletApplicationIT {
 
     @Test
     void concurrentDepositsOfTheSameWalletAreAllCredited() throws Exception {
-        stripe.stubFor(post("/charges").willReturn(okJson("{\"id\": \"payment-1\"}").withFixedDelay(50)));
+        stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template").withFixedDelay(50)));
         String walletId = createWallet();
         int requests = 30;
 
@@ -373,7 +415,7 @@ public class WalletApplicationIT {
 
     @Test
     void concurrentDepositsWithTheSameKeyChargeTheCardOnce() throws Exception {
-        stripe.stubFor(post("/charges").willReturn(okJson("{\"id\": \"payment-1\"}").withFixedDelay(300)));
+        stripe.stubFor(post("/charges").willReturn(okJson(RECEIPT).withTransformers("response-template").withFixedDelay(300)));
         String walletId = createWallet();
 
         List<HttpStatusCode> statuses = inParallel(10, i -> deposit(walletId, "same-key", "10.00").getStatusCode());

@@ -5,6 +5,8 @@ import lombok.AllArgsConstructor;
 import lombok.NonNull;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.client.RestTemplateBuilder;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
@@ -19,7 +21,7 @@ import java.time.Duration;
 /**
  * Handles the communication with Stripe.
  *
- * A real implementation would call to String using their API/SDK.
+ * A real implementation would call to Stripe using their API/SDK.
  * This dummy implementation throws an error when trying to charge less than 10€.
  */
 @Service
@@ -59,7 +61,7 @@ class StripeService {
      * @param amount The amount that will be charged.
      *
      * @throws StripeAmountTooSmallException when Stripe rejected the charge: nothing was charged.
-     * @throws StripeRequestRejectedException when Stripe refused the request with another 4xx: nothing was charged.
+     * @throws StripeRequestRejectedException when Stripe explicitly refused the request: nothing was charged.
      * @throws StripeUnreachableException when the request never got to Stripe: nothing was charged.
      * @throws StripeServiceException for anything else (timeout, 5xx, unreadable response):
      *         the caller cannot know whether the card was charged.
@@ -67,10 +69,14 @@ class StripeService {
     public Payment charge(@NonNull String creditCardNumber, @NonNull BigDecimal amount) throws StripeServiceException {
         ChargeRequest body = new ChargeRequest(creditCardNumber, amount);
         try {
-            Payment payment = restTemplate.postForObject(chargesUri, body, Payment.class);
-            // Without a payment id the charge can be neither proved nor refunded, so it is not a confirmed charge.
-            if (payment == null || payment.getId() == null || payment.getId().isBlank()) {
-                throw new StripeServiceException("Stripe answered a charge without a payment id");
+            ResponseEntity<Payment> response = restTemplate.postForEntity(chargesUri, body, Payment.class);
+            Payment payment = response.getBody();
+            if (payment == null || payment.id() == null || payment.id().isBlank() || payment.id().length() > 255) {
+                throw new StripeServiceException("Stripe answered without a usable payment id");
+            }
+            if (response.getStatusCode() != HttpStatus.OK || payment.amount() == null
+                    || payment.amount().compareTo(amount) != 0) {
+                throw new UnconfirmedPayment(payment.id());
             }
             return payment;
         } catch (RestClientException e) {
@@ -96,13 +102,28 @@ class StripeService {
         return false;
     }
 
-    /**
-     * Refunds the specified payment.
-     */
-    public void refund(@NonNull String paymentId) throws StripeServiceException {
+    static final class UnconfirmedPayment extends StripeServiceException {
+        final String paymentId;
+
+        UnconfirmedPayment(String paymentId) {
+            super("Stripe did not confirm the requested amount");
+            this.paymentId = paymentId;
+        }
+    }
+
+    private record Refund(String id, @JsonProperty("payment_id") String paymentId, BigDecimal amount) {
+    }
+
+    public void refund(String paymentId, BigDecimal amount) {
         try {
-            // Object.class because we don't read the body here.
-            restTemplate.postForEntity(refundsUriTemplate, null, Object.class, paymentId);
+            ResponseEntity<Refund> response = restTemplate.postForEntity(refundsUriTemplate, null, Refund.class, paymentId);
+            Refund refund = response.getBody();
+            // The simulator confirms a full refund with HTTP 200 and a receipt.
+            if (response.getStatusCode() != HttpStatus.OK || refund == null
+                    || refund.id() == null || refund.id().isBlank() || !paymentId.equals(refund.paymentId())
+                    || refund.amount() == null || refund.amount().compareTo(amount) != 0) {
+                throw new StripeServiceException("Stripe did not confirm the full refund");
+            }
         } catch (RestClientException e) {
             throw new StripeServiceException("The refund request to Stripe failed", e);
         }

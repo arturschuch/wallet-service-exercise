@@ -61,8 +61,8 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(PaymentGatewayException.class)
     ProblemDetail paymentsPlatformFailed(PaymentGatewayException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY,
-                "The payments platform did not confirm the charge, so it is not known whether the card was charged. "
-                        + "Nothing was added to the wallet and the deposit failed.");
+                "The charge needs reconciliation. Nothing was added to the wallet. "
+                        + "Keep the original idempotency key and check the transaction history before retrying.");
     }
 
     @ExceptionHandler(PaymentGatewayUnavailableException.class)
@@ -76,7 +76,7 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     ProblemDetail depositNotCredited(DepositNotCreditedException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.INTERNAL_SERVER_ERROR,
                 "The card was charged but the wallet could not be credited. The deposit failed and the charge "
-                        + "is refunded, or recorded to be refunded. Try again with a new idempotency key.");
+                        + "is refunded, or recorded to be refunded. Check the transaction history for confirmation.");
     }
 
     /** Anything that was not expected. The cause goes to the log, not to the client. */

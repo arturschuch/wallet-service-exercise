@@ -25,11 +25,12 @@ management:
         readiness:
           include: readinessState, db
 wallet.deposit:
-  # A deposit still pending after this long was abandoned by an instance that died, and is failed.
+  # A deposit still pending after this long needs reconciliation.
   # It has to stay well above the longest a request can take, which the two timeouts below decide.
   pending-timeout: PT2M
   abandoned-check-interval: PT1M
 stripe.simulator:
+  max-concurrent-calls: 32
   connect-timeout: PT2S
   read-timeout: PT10S
 # API documentation: /swagger-ui.html and /v3/api-docs

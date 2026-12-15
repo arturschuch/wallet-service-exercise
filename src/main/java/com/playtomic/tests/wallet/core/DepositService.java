@@ -2,22 +2,14 @@ package com.playtomic.tests.wallet.core;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.util.Optional;
 import java.util.UUID;
 
-/**
- * Deposits money into a wallet in three steps, each one its own database transaction:
- * record a pending deposit, charge the card, credit the wallet.
- *
- * The charge is a remote call, so it deliberately runs outside any database transaction:
- * no connection or row lock is held while we wait for the payments platform.
- *
- * A deposit always ends: completed, or failed with the reason. The reasons below are the ones
- * that say something about the charge. Any other reason is the code of a refusal by the platform.
- */
+/** Record the intent and settle the deposit in short transactions around the remote call. */
 @Service
 @RequiredArgsConstructor
 @Slf4j
@@ -25,10 +17,6 @@ public class DepositService {
 
     /** The platform could not be reached or did not take the request: nothing was charged. */
     static final String PLATFORM_UNAVAILABLE = "payments_platform_unavailable";
-    /**
-     * Nobody knows whether the card was charged: the platform timed out or failed, or the instance
-     * died half way. The wallet is not credited, and the deposit has to be checked with the platform.
-     */
     static final String CHARGE_UNCONFIRMED = "charge_unconfirmed";
     /** The card was charged, the wallet was not credited, and the charge has not been given back yet. */
     static final String REFUND_PENDING = "credit_failed_refund_pending";
@@ -64,6 +52,8 @@ public class DepositService {
             case COMPLETED -> first;
             case PENDING -> throw new IdempotencyConflictException(
                     "A deposit with this idempotency key is still being processed");
+            case RECONCILIATION -> throw new PaymentGatewayException("Charge needs reconciliation", null);
+            case REFUND_PENDING, REFUNDED -> throw new DepositNotCreditedException();
             case FAILED -> throw failure(first.getFailureReason());
         };
     }
@@ -73,12 +63,6 @@ public class DepositService {
         if (PLATFORM_UNAVAILABLE.equals(reason)) {
             return new PaymentGatewayUnavailableException("The payments platform was not available", null);
         }
-        if (CHARGE_UNCONFIRMED.equals(reason)) {
-            return new PaymentGatewayException("The payments platform did not confirm the charge", null);
-        }
-        if (REFUND_PENDING.equals(reason) || REFUNDED.equals(reason)) {
-            return new DepositNotCreditedException();
-        }
         return new DepositRejectedException(reason);
     }
 
@@ -86,29 +70,31 @@ public class DepositService {
         try {
             return payments.charge(creditCardNumber, deposit.getAmount());
         } catch (PaymentRejectedException rejected) {
-            fail(deposit, rejected.getReason());
+            ledger.failDeposit(deposit, rejected.getReason());
             throw new DepositRejectedException(rejected.getReason());
         } catch (PaymentGatewayUnavailableException unavailable) {
             // It is certain that nothing was charged.
             log.error("Deposit {} failed because the payments platform is not available", deposit.getId(), unavailable);
-            fail(deposit, PLATFORM_UNAVAILABLE);
+            ledger.failDeposit(deposit, PLATFORM_UNAVAILABLE);
             throw unavailable;
         } catch (PaymentGatewayException unknown) {
-            // The card may have been charged, and there is no payment id to credit or to refund.
-            // The deposit ends here, failed, and its reason says that it has to be checked.
-            log.error("Deposit {} failed because its charge was not confirmed", deposit.getId(), unknown);
-            ledger.failDeposit(deposit, null, CHARGE_UNCONFIRMED);
+            log.error("Deposit {} needs reconciliation, reported payment {}", deposit.getId(), unknown.getPaymentId(), unknown);
+            try {
+                ledger.requestReconciliation(deposit, unknown.getPaymentId(), CHARGE_UNCONFIRMED);
+            } catch (DataIntegrityViolationException conflict) {
+                checkDuplicate(deposit, unknown.getPaymentId(), conflict);
+                throw conflict;
+            }
             throw unknown;
         }
     }
 
-    /**
-     * Fails a deposit that was certainly not charged. If it was given up as unconfirmed while the
-     * platform was answering, what the platform said replaces that: there is nothing to check.
-     */
-    private void fail(WalletTransaction deposit, String reason) {
-        if (!ledger.failDeposit(deposit, null, reason)) {
-            ledger.changeFailureReason(deposit, CHARGE_UNCONFIRMED, reason);
+    // The failed transaction has rolled back. Never compensate a payment belonging to another deposit.
+    private void checkDuplicate(WalletTransaction deposit, String paymentId, DataIntegrityViolationException conflict) {
+        if (paymentId != null && transactions.existsByPaymentIdAndIdNot(paymentId, deposit.getId())) {
+            log.error("Payment {} already belongs to another deposit, check deposit {}", paymentId, deposit.getId());
+            ledger.requestReconciliation(deposit, null, "duplicate_payment");
+            throw new PaymentGatewayException("Duplicate payment confirmation", conflict);
         }
     }
 
@@ -119,12 +105,20 @@ public class DepositService {
                 return completed.get();
             }
             // Only possible when this request took so long that the deposit was given up meanwhile.
-            log.error("Deposit {} was charged as payment {} after it had been failed", deposit.getId(), paymentId);
+            log.error("Deposit {} received late payment {}", deposit.getId(), paymentId);
         } catch (RuntimeException creditFailure) {
+            if (creditFailure instanceof DataIntegrityViolationException conflict) {
+                checkDuplicate(deposit, paymentId, conflict);
+            }
             log.error("Deposit {} was charged as payment {} but the wallet could not be credited",
                     deposit.getId(), paymentId, creditFailure);
         }
-        return giveBack(deposit, paymentId);
+        try {
+            return giveBack(deposit, paymentId);
+        } catch (DataIntegrityViolationException conflict) {
+            checkDuplicate(deposit, paymentId, conflict);
+            throw conflict;
+        }
     }
 
     /** The card was charged and the wallet was not credited: the charge goes back. */
@@ -133,21 +127,21 @@ public class DepositService {
         // refunded, and if the refund fails the ledger still knows which payment has to be given back.
         // If it can not even be recorded (the database is down), the refund is not sent: this throws,
         // the payment id is in the log line of the failed credit, and the deposit ends as unconfirmed.
-        if (!ledger.oweRefund(deposit, paymentId, REFUND_PENDING)) {
+        if (!ledger.oweRefund(deposit, paymentId)) {
             // Nothing is owed because it is completed: the credit went through and only its answer was lost.
             return transactions.findById(deposit.getId())
                     .filter(found -> found.getStatus() == TransactionStatus.COMPLETED)
                     .orElseThrow(DepositNotCreditedException::new);
         }
         try {
-            payments.refund(paymentId);
+            payments.refund(paymentId, deposit.getAmount());
         } catch (RuntimeException refundFailure) {
             log.error("Deposit {} (payment {}) could not be refunded and is still owed",
                     deposit.getId(), paymentId, refundFailure);
             throw new DepositNotCreditedException();
         }
         try {
-            ledger.changeFailureReason(deposit, REFUND_PENDING, REFUNDED);
+            ledger.confirmRefund(deposit, paymentId);
         } catch (RuntimeException markFailure) {
             log.error("Deposit {} (payment {}) was refunded but is still recorded as owed",
                     deposit.getId(), paymentId, markFailure);
