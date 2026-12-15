@@ -1,36 +1,72 @@
 # Wallet service
 
-My solution to the Playtomic backend technical test. This repository has two documents:
+My solution to the [Playtomic backend exercise](#the-exercise-as-it-was-given). The two required operations are
+reading a wallet and topping it up by card. I also implemented purchases, full refunds and transaction history
+to test what happens when several requests compete for the same balance.
 
-- **What was requested**: the statement of the exercise, kept exactly as it was given, at the end of this file.
-- **What I decided and why**: [SOLUTION.md](SOLUTION.md). It explains the decisions I took, how the service stays
-  correct with several instances, what I changed in the code that was given, and what I left out.
-
-## Run it
-
+```mermaid
+flowchart LR
+    client[Client] --> a["Wallet API · JVM 1"]
+    client --> b["Wallet API · JVM 2"]
+    a --> db[(PostgreSQL)]
+    b --> db
+    a --> stripe[Stripe simulator]
+    b --> stripe
 ```
+
+A retry can land on either instance. Both write to the same PostgreSQL database, so I enforce the balance
+and uniqueness rules there. [Solution notes](SOLUTION.md) walk through two concurrent purchases and what
+happens when a card charge times out.
+
+## Run locally
+
+You'll need Java 17, Maven and Docker with Compose. Start PostgreSQL and the Stripe simulator, then run the API.
+
+```sh
 docker compose up -d
 mvn spring-boot:run
 ```
 
-`docker compose up -d` starts what the service needs around it: a PostgreSQL and the Stripe simulator.
+Open [Swagger UI](http://localhost:8090/swagger-ui.html) to try all six endpoints.
 
-The endpoints are documented with Swagger, where they can also be tried: http://localhost:8090/swagger-ui.html
+## Try a deposit twice
 
-To see two instances share the same wallets, start a second one on another port:
+Run this in another terminal with `curl` and `jq`. It creates an empty wallet and sends the same €25 deposit twice.
 
+```sh
+api=http://localhost:8090
+wallet_id=$(curl -fsS -X POST "$api/wallets" | jq -er '.id')
+
+for attempt in 1 2
+do
+  curl -fsS "$api/wallets/$wallet_id/deposits" \
+    -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: demo-deposit' \
+    -d '{"credit_card":"4242 4242 4242 4242","amount":25}' | jq '{id, status}'
+done
+
+curl -fsS "$api/wallets/$wallet_id" | jq '{balance, currency}'
 ```
+
+Both responses should show the same transaction ID and `COMPLETED`. The final balance should be **€25**.
+Use the same key when retrying a request whose response you lost.
+
+To try this across JVMs, start a second instance in another terminal. Then change `api` to
+`http://localhost:8091` and rerun just the deposit loop and balance check with the same `wallet_id`.
+
+```sh
 mvn spring-boot:run -Dspring-boot.run.arguments=--server.port=8091
 ```
 
-## Test it
+## Run the tests
 
-```
+```sh
 mvn verify
 ```
 
-The tests that touch the database start their own PostgreSQL with Testcontainers, so Docker has to be running, but
-not the compose stack.
+Docker must be running. Testcontainers starts PostgreSQL and WireMock stands in for Stripe, so you can run
+the suite with the Compose services stopped. [GitHub Actions](.github/workflows/verify.yml) runs the same
+command on pull requests.
 
 ## The exercise, as it was given
 
